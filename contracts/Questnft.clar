@@ -22,11 +22,20 @@
 (define-constant err-guild-quest-not-found (err u117))
 (define-constant err-guild-quest-already-completed (err u118))
 (define-constant err-insufficient-guild-level (err u119))
+(define-constant err-fusion-recipe-not-found (err u120))
+(define-constant err-insufficient-materials (err u121))
+(define-constant err-invalid-fusion-recipe (err u122))
+(define-constant err-fusion-recipe-inactive (err u123))
+(define-constant err-material-not-owned (err u124))
+(define-constant err-duplicate-material (err u125))
+(define-constant err-insufficient-fusion-level (err u126))
+(define-constant err-fusion-cooldown-active (err u127))
 
 (define-data-var last-token-id uint u0)
 (define-data-var quest-counter uint u0)
 (define-data-var guild-counter uint u0)
 (define-data-var guild-quest-counter uint u0)
+(define-data-var fusion-recipe-counter uint u0)
 
 (define-map token-metadata uint {
     name: (string-ascii 64),
@@ -90,6 +99,30 @@
 
 (define-map guild-quest-completions {guild-id: uint, quest-id: uint} bool)
 
+;; Fusion system maps
+(define-map fusion-recipes uint {
+    name: (string-ascii 64),
+    description: (string-ascii 256),
+    result-name: (string-ascii 64),
+    result-image: (string-ascii 256),
+    result-rarity: (string-ascii 16),
+    result-power: uint,
+    required-level: uint,
+    material-count: uint,
+    fusion-cost: uint,
+    cooldown-blocks: uint,
+    is-active: bool,
+    creator: principal
+})
+
+(define-map fusion-materials {recipe-id: uint, material-index: uint} {
+    required-rarity: (string-ascii 16),
+    min-power: uint,
+    burn-on-use: bool
+})
+
+(define-map player-fusion-cooldowns principal uint)
+
 (define-map marketplace uint {
     price: uint,
     seller: principal,
@@ -150,6 +183,23 @@
 
 (define-read-only (get-guild-member-at-index (guild-id uint) (member-index uint))
     (ok (map-get? guild-member-list {guild-id: guild-id, member-index: member-index}))
+)
+
+;; Fusion system read-only functions
+(define-read-only (get-fusion-recipe (recipe-id uint))
+    (ok (map-get? fusion-recipes recipe-id))
+)
+
+(define-read-only (get-fusion-material (recipe-id uint) (material-index uint))
+    (ok (map-get? fusion-materials {recipe-id: recipe-id, material-index: material-index}))
+)
+
+(define-read-only (get-player-fusion-cooldown (player principal))
+    (ok (default-to u0 (map-get? player-fusion-cooldowns player)))
+)
+
+(define-read-only (can-player-fuse (player principal))
+    (ok (>= stacks-block-height (default-to u0 (map-get? player-fusion-cooldowns player))))
 )
 
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
@@ -427,3 +477,185 @@
         (ok true)
     )
 )
+
+;; Fusion system functions
+(define-public (create-fusion-recipe
+    (name (string-ascii 64))
+    (description (string-ascii 256))
+    (result-name (string-ascii 64))
+    (result-image (string-ascii 256))
+    (result-rarity (string-ascii 16))
+    (result-power uint)
+    (required-level uint)
+    (material-count uint)
+    (fusion-cost uint)
+    (cooldown-blocks uint))
+    (let
+        ((recipe-id (+ (var-get fusion-recipe-counter) u1)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> material-count u0) err-invalid-fusion-recipe)
+        (asserts! (<= material-count u5) err-invalid-fusion-recipe)
+        
+        (map-set fusion-recipes recipe-id {
+            name: name,
+            description: description,
+            result-name: result-name,
+            result-image: result-image,
+            result-rarity: result-rarity,
+            result-power: result-power,
+            required-level: required-level,
+            material-count: material-count,
+            fusion-cost: fusion-cost,
+            cooldown-blocks: cooldown-blocks,
+            is-active: true,
+            creator: tx-sender
+        })
+        
+        (var-set fusion-recipe-counter recipe-id)
+        (ok recipe-id)
+    )
+)
+
+(define-public (set-fusion-material
+    (recipe-id uint)
+    (material-index uint)
+    (required-rarity (string-ascii 16))
+    (min-power uint)
+    (burn-on-use bool))
+    (let
+        ((recipe (unwrap! (map-get? fusion-recipes recipe-id) err-fusion-recipe-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (< material-index (get material-count recipe)) err-invalid-fusion-recipe)
+        
+        (map-set fusion-materials {recipe-id: recipe-id, material-index: material-index} {
+            required-rarity: required-rarity,
+            min-power: min-power,
+            burn-on-use: burn-on-use
+        })
+        
+        (ok true)
+    )
+)
+
+(define-public (fuse-nfts (recipe-id uint) (material-token-ids (list 5 uint)))
+    (let
+        ((recipe (unwrap! (map-get? fusion-recipes recipe-id) err-fusion-recipe-not-found))
+         (player-data (default-to {level: u1, experience: u0, quests-completed: u0} 
+                      (map-get? player-stats tx-sender)))
+         (new-token-id (+ (var-get last-token-id) u1))
+         (cooldown-end (+ stacks-block-height (get cooldown-blocks recipe))))
+        
+        ;; Validate recipe and player requirements
+        (asserts! (get is-active recipe) err-fusion-recipe-inactive)
+        (asserts! (>= (get level player-data) (get required-level recipe)) err-insufficient-fusion-level)
+        (asserts! (>= stacks-block-height (default-to u0 (map-get? player-fusion-cooldowns tx-sender))) err-fusion-cooldown-active)
+        (asserts! (is-eq (len material-token-ids) (get material-count recipe)) err-insufficient-materials)
+        
+        ;; Validate materials and ownership
+        (try! (validate-fusion-materials recipe-id material-token-ids))
+        
+        ;; Pay fusion cost
+        (try! (stx-transfer? (get fusion-cost recipe) tx-sender contract-owner))
+        
+        ;; Burn materials if required
+        (try! (process-fusion-materials recipe-id material-token-ids))
+        
+        ;; Create new fused NFT
+        (try! (nft-mint? quest-nft new-token-id tx-sender))
+        
+        (map-set token-metadata new-token-id {
+            name: (get result-name recipe),
+            description: (get description recipe),
+            image: (get result-image recipe),
+            rarity: (get result-rarity recipe),
+            quest-id: u0,
+            power: (get result-power recipe)
+        })
+        
+        ;; Set fusion cooldown
+        (map-set player-fusion-cooldowns tx-sender cooldown-end)
+        
+        ;; Update player experience
+        (map-set player-stats tx-sender 
+            (merge player-data {experience: (+ (get experience player-data) (get result-power recipe))}))
+        
+        (var-set last-token-id new-token-id)
+        (ok new-token-id)
+    )
+)
+
+;; Helper function to validate fusion materials
+(define-private (validate-fusion-materials (recipe-id uint) (token-ids (list 5 uint)))
+    (begin
+        (try! (validate-material-at-index recipe-id u0 token-ids))
+        (try! (validate-material-at-index recipe-id u1 token-ids))
+        (try! (validate-material-at-index recipe-id u2 token-ids))
+        (try! (validate-material-at-index recipe-id u3 token-ids))
+        (try! (validate-material-at-index recipe-id u4 token-ids))
+        (ok true)
+    )
+)
+
+(define-private (validate-material-at-index (recipe-id uint) (index uint) (token-ids (list 5 uint)))
+    (let
+        ((material-req (map-get? fusion-materials {recipe-id: recipe-id, material-index: index})))
+        (if (is-some material-req)
+            (let
+                ((token-id (unwrap! (element-at token-ids index) err-insufficient-materials))
+                 (token-meta (unwrap! (map-get? token-metadata token-id) err-nft-not-found))
+                 (material (unwrap! material-req err-invalid-fusion-recipe)))
+                
+                ;; Check ownership
+                (asserts! (is-eq (some tx-sender) (nft-get-owner? quest-nft token-id)) err-material-not-owned)
+                
+                ;; Check material requirements
+                (asserts! (is-eq (get rarity token-meta) (get required-rarity material)) err-insufficient-materials)
+                (asserts! (>= (get power token-meta) (get min-power material)) err-insufficient-materials)
+                
+                (ok true)
+            )
+            (ok true)
+        )
+    )
+)
+
+;; Helper function to process materials (burn if required)
+(define-private (process-fusion-materials (recipe-id uint) (token-ids (list 5 uint)))
+    (begin
+        (try! (process-material-at-index recipe-id u0 token-ids))
+        (try! (process-material-at-index recipe-id u1 token-ids))
+        (try! (process-material-at-index recipe-id u2 token-ids))
+        (try! (process-material-at-index recipe-id u3 token-ids))
+        (try! (process-material-at-index recipe-id u4 token-ids))
+        (ok true)
+    )
+)
+
+(define-private (process-material-at-index (recipe-id uint) (index uint) (token-ids (list 5 uint)))
+    (let
+        ((material-req (map-get? fusion-materials {recipe-id: recipe-id, material-index: index})))
+        (if (is-some material-req)
+            (let
+                ((token-id (unwrap! (element-at token-ids index) err-insufficient-materials))
+                 (material (unwrap! material-req err-invalid-fusion-recipe)))
+                
+                (if (get burn-on-use material)
+                    (nft-burn? quest-nft token-id tx-sender)
+                    (ok true)
+                )
+            )
+            (ok true)
+        )
+    )
+)
+
+(define-public (toggle-fusion-recipe-status (recipe-id uint))
+    (let
+        ((recipe (unwrap! (map-get? fusion-recipes recipe-id) err-fusion-recipe-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set fusion-recipes recipe-id (merge recipe {is-active: (not (get is-active recipe))}))
+        (ok true)
+    )
+)
+
+
